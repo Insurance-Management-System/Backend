@@ -1,0 +1,120 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # JWT auth microservice - owns users, roles, tokens
+  auth-service:
+    build: ./auth_extracted/spring_boot_auth
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      # Overrides the "localhost" host baked into application.properties - Spring Boot lets
+      # any property be overridden this way via environment variables, no source change needed.
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/auth_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+      AUTH_DB_USERNAME: root
+      AUTH_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      IMS_INTERNAL_SERVICE_TOKEN: ${IMS_INTERNAL_SERVICE_TOKEN}
+      IMS_SERVICE_URL: http://ims-backend:8081/api/internal
+    ports:
+      - "127.0.0.1:9092:9092"
+
+  # Insurance monolith - customers, policies, claims, payments history, notifications
+  ims-backend:
+    build: ./backend/InsuranceManagementSystem
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/IMS?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+      IMS_DB_USERNAME: root
+      IMS_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      IMS_INTERNAL_SERVICE_TOKEN: ${IMS_INTERNAL_SERVICE_TOKEN}
+      DOCUMENT_SERVICE_URL: http://document-service:8084/api/documents
+    ports:
+      - "127.0.0.1:8081:8081"
+
+  # Razorpay order/signature flow
+  payment-service:
+    build: ./payment/payment-service
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/payment_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+      PAYMENT_DB_USERNAME: root
+      PAYMENT_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET}
+    ports:
+      - "127.0.0.1:8082:8082"
+
+  # Stores document metadata + files in MongoDB (GridFS), proxies AI analysis requests
+  document-service:
+    build: ./document-service/Insurance.DocumentService
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      Mongo__ConnectionString: mongodb://mongo:27017
+      Mongo__Database: insurance_documents
+      AiAnalysis__BaseUrl: http://ai-service:8085
+    ports:
+      - "127.0.0.1:8084:8084"
+
+  # Analyzes uploaded documents via OpenRouter - never touches a database directly
+  ai-service:
+    build: ./ai-document-analysis
+    restart: unless-stopped
+    environment:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL}
+      PORT: 8085
+    ports:
+      - "127.0.0.1:8085:8085"
+
+  # React frontend, built and served as static files via nginx
+  frontend:
+    build: ./frontend/Insurance_Management_System_Frontend_V1.0
+    restart: unless-stopped
+    depends_on:
+      - auth-service
+      - ims-backend
+      - payment-service
+      - document-service
+    # nginx (inside this container) reverse-proxies every /api/* call to the right backend,
+    # so this is the ONLY port a browser (or a Cloudflare Tunnel) ever needs to reach.
+    ports:
+      - "127.0.0.1:5173:80"
+
+volumes:
+  mysql_data:
+  mongo_data:
