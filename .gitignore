@@ -1,0 +1,8 @@
+.env
+node_modules/
+target/
+bin/
+obj/
+__pycache__/
+venv/
+*.pyc
